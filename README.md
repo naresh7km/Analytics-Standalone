@@ -39,6 +39,8 @@ Open **http://localhost:3000/** for the admin UI. Requires Node 18+.
 
 - **Website picker** (top bar) — pick one, several, or all websites. The table *and* the KPI cards (Unique visitors, Active now, Total clicks, Avg duration) follow the selection. Your selection is remembered in the browser. Hover a site and click **only** to jump to just that one.
 - **Date** — IST day, with previous/next and Today shortcuts.
+- **Fullscr / Hidden percentages** (above the columns) — share of all unique visitors who went fullscreen, or hid/left the tab, at least once.
+- **Export** — tick visitors (or select all), then **Export .json** (one list) or **Export .jsonl** (one session per line). Covers all their sessions for the chosen date and websites. Tick **Include timeline** to add each session’s events.
 - Click any row for the session timeline and mouse replay. `Esc` closes it.
 - Light/dark toggle in the top-right.
 
@@ -67,6 +69,7 @@ All admin endpoints accept `from` / `to` (epoch ms) and `sites` (comma-separated
 | `GET /admin/analytics/stats` | KPI numbers |
 | `GET /admin/analytics/sites` | Websites seen, with visitor/session counts for the range |
 | `GET /admin/analytics/session/:id/events` | Timeline events for one session |
+| `POST /admin/analytics/events` | Timelines for up to 50 sessions: `{ "ids": ["…"] }` |
 | `DELETE /admin/analytics/ip/:ip` | Delete one IP’s sessions (new visits are still tracked) |
 | `POST /admin/analytics/delete-ips` | Same for many IPs: `{ "ips": ["1.2.3.4"] }` |
 | `GET /admin/stream` | Server-sent events for live updates |

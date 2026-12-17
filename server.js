@@ -348,6 +348,27 @@ app.get("/admin/analytics/session/:id/events", async (req, res) => {
   }
 });
 
+/** Timelines for several sessions at once, used by the dashboard export. */
+app.post("/admin/analytics/events", async (req, res) => {
+  try {
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids) || !ids.length || ids.length > 50 || !ids.every(validSessionId)) {
+      return res.status(400).json({ error: "ids[] required (max 50)" });
+    }
+    const pipeline = redis.pipeline();
+    for (const id of ids) pipeline.lrange(keySessionEvents(id), 0, -1);
+    const results = await pipeline.exec();
+    const events = {};
+    results.forEach(([err, raw], i) => {
+      if (err) throw err;
+      events[ids[i]] = raw.map((r) => { try { return JSON.parse(r); } catch { return null; } }).filter(Boolean);
+    });
+    res.json({ events });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post("/admin/analytics/clear-stale", async (req, res) => {
   try {
     const ids = await redis.zrevrange(KEY_ANALYTICS, 0, -1);
@@ -439,6 +460,7 @@ app.get("/admin/analytics/stats", async (req, res) => {
     const activeIPs = new Set();
     const gclidIPs  = new Set();
     const fullscreenIPs = new Set();
+    const hiddenIPs = new Set();
     const now = Date.now();
     for (const s of sessions) {
       const ip = s.ip || "unknown";
@@ -446,6 +468,7 @@ app.get("/admin/analytics/stats", async (req, res) => {
       if (now - Number(s.lastSeen) < ACTIVE_WINDOW_MS) activeIPs.add(ip);
       if ((s.gclid || "").trim()) { withGclid++; gclidIPs.add(ip); }
       if (s.hadFullscreen === "true" || s.isFullscreen === "true") fullscreenIPs.add(ip);
+      if (Number(s.hiddenCount) > 0) hiddenIPs.add(ip);
       totalClicks += Number(s.clicks) || 0;
       const activeDur = activeDurationOf(s);
       if (activeDur > 0) { totalDuration += activeDur; durCount++; }
@@ -458,6 +481,7 @@ app.get("/admin/analytics/stats", async (req, res) => {
       withGclid,
       gclidIPs:    gclidIPs.size,
       fullscreenIPs: fullscreenIPs.size,
+      hiddenIPs:   hiddenIPs.size,
       totalClicks,
       avgDuration: durCount ? Math.round(totalDuration / durCount) : 0,
     });
