@@ -180,12 +180,12 @@
     send("visibility", null, document.hidden);
   });
 
-  // ── Heartbeat — 15 s so stale sessions go gray within ~35 s of closing ─
+  // ── Heartbeat — every 5 s ─────────────────────────────────────────────
   setInterval(function () {
     if (ended) return;
     send("heartbeat");
     flushEvents();
-  }, 15000);
+  }, 5000);
 
   // ── End ───────────────────────────────────────────────────────────────
   // pagehide fires reliably on mobile + bfcache; beforeunload is a fallback.

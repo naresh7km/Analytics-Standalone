@@ -25,27 +25,46 @@ app.use(cors());
 // (sendBeacon can't send application/json cross-origin without a preflight).
 app.use(express.json({ limit: "256kb", type: ["application/json", "text/plain"] }));
 
-// ─── Optional admin password (HTTP Basic auth) ────────────────────
-// Public endpoints: tracking + tracker script + health. Everything else
-// (dashboard page, /admin/* API, SSE stream) needs the password when set.
-const PUBLIC_PATHS = new Set(["/track", "/track/events", "/tracker.js", "/health"]);
+// ─── Admin password ───────────────────────────────────────────────
+// Everything under /admin needs a login token. Tracking, the tracker script,
+// /health and the dashboard page itself (which contains no data) stay public.
+// Tokens are signed with ADMIN_PASSWORD, so changing it logs everyone out.
+const TOKEN_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_FAILED_LOGINS_PER_MIN = 20;
 
-function safeEqual(a, b) {
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+const sha256 = (v) => crypto.createHash("sha256").update(String(v)).digest();
+const safeEqual = (a, b) => crypto.timingSafeEqual(sha256(a), sha256(b));
+const sign = (exp) => crypto.createHmac("sha256", ADMIN_PASSWORD).update(`analytics:${exp}`).digest("hex");
+
+function validToken(token) {
+  const [exp, sig] = String(token).split(".");
+  return Number(exp) > Date.now() && safeEqual(sig, sign(exp));
 }
 
-app.use((req, res, next) => {
-  if (!ADMIN_PASSWORD || PUBLIC_PATHS.has(req.path) || req.method === "OPTIONS") return next();
-  const header = req.headers.authorization || "";
-  if (header.startsWith("Basic ")) {
-    const decoded = Buffer.from(header.slice(6), "base64").toString();
-    const pass = decoded.slice(decoded.indexOf(":") + 1);
-    if (safeEqual(pass, ADMIN_PASSWORD)) return next();
+let failedLogins = 0, failWindowStart = 0;
+
+app.post("/login", (req, res) => {
+  if (!ADMIN_PASSWORD) return res.status(503).json({ error: "ADMIN_PASSWORD is not set on the server" });
+  const now = Date.now();
+  if (now - failWindowStart > 60_000) { failWindowStart = now; failedLogins = 0; }
+  if (failedLogins >= MAX_FAILED_LOGINS_PER_MIN) {
+    return res.status(429).json({ error: "Too many wrong attempts — wait a minute and try again" });
   }
-  res.setHeader("WWW-Authenticate", 'Basic realm="Analytics", charset="UTF-8"');
-  res.status(401).send("Authentication required");
+  const { password } = req.body || {};
+  if (typeof password !== "string" || !safeEqual(password, ADMIN_PASSWORD)) {
+    failedLogins++;
+    return res.status(401).json({ error: "Wrong password" });
+  }
+  const exp = now + TOKEN_TTL_MS;
+  res.json({ token: `${exp}.${sign(exp)}` });
+});
+
+app.use("/admin", (req, res, next) => {
+  // Without a password the data stays locked rather than public
+  if (!ADMIN_PASSWORD) return res.status(503).json({ error: "ADMIN_PASSWORD is not set on the server" });
+  const header = req.headers.authorization || "";
+  if (header.startsWith("Bearer ") && validToken(header.slice(7))) return next();
+  res.status(401).json({ error: "Login required" });
 });
 
 // Admin UI (same-origin → BACKEND can be "")
@@ -60,6 +79,8 @@ const ACTIVE_WINDOW_MS      = 45 * 1000;
 
 const keySession       = (id) => `analytics:session:${id}`;
 const keySessionEvents = (id) => `analytics:session:${id}:events`;
+// Marks a deleted session so a tab that is still open can't recreate it
+const keyDeleted       = (id) => `analytics:deleted:${id}`;
 const MAX_TIMELINE_EVENTS = 2000;
 const MAX_EVENTS_PER_REQUEST = 300;
 
@@ -159,8 +180,7 @@ app.post("/track", async (req, res) => {
     }
 
     const ip = clientIp(req);
-    const isBlocked = await redis.get(`analytics:blocked:${ip}`);
-    if (isBlocked) return res.status(200).json({ ok: true });
+    if (await redis.exists(keyDeleted(sessionId))) return res.status(200).json({ ok: true });
 
     const now = Date.now();
     const sKey = keySession(sessionId);
@@ -196,8 +216,6 @@ app.post("/track", async (req, res) => {
         hiddenCount:    0,
         hiddenDuration: 0,
         lastHiddenTs:   0,
-        escCount:       0,
-        textCount:      0,
         hadMouseMove:   "false",
       };
       const tx = redis.multi();
@@ -258,13 +276,9 @@ app.post("/track/events", async (req, res) => {
     if (!events.length) return res.status(200).json({ ok: true });
 
     const sKey = keySession(sessionId);
-    // Ignore events for unknown sessions (or blocked IPs). Previously these
+    // Ignore events for unknown or deleted sessions. Previously these
     // created orphan hashes via HINCRBY that never expired.
-    const [exists, blocked] = await Promise.all([
-      redis.hexists(sKey, "id"),
-      redis.get(`analytics:blocked:${clientIp(req)}`),
-    ]);
-    if (!exists || blocked) return res.status(200).json({ ok: true });
+    if (!(await redis.hexists(sKey, "id"))) return res.status(200).json({ ok: true });
 
     const eKey = keySessionEvents(sessionId);
     const tx = redis.multi();
@@ -274,8 +288,6 @@ app.post("/track/events", async (req, res) => {
     await tx.exec();
 
     const hiddenIncrements = events.filter((ev) => ev.type === "page_hidden").length;
-    const escIncrements    = events.filter((ev) => ev.type === "key" && (ev.data || {}).key === "Escape").length;
-    const textIncrements   = events.filter((ev) => ev.type === "key" && (ev.data || {}).key === "[text]").length;
     const hasMouseMove     = events.some((ev) => ev.type === "mouse");
 
     let hiddenDurationDelta = 0;
@@ -295,12 +307,10 @@ app.post("/track/events", async (req, res) => {
       }
     }
 
-    const changed = hiddenIncrements || escIncrements || textIncrements || hasMouseMove || hiddenDurationDelta;
+    const changed = hiddenIncrements || hasMouseMove || hiddenDurationDelta;
     if (changed || lastHiddenTs !== null) {
       const ux = redis.multi();
       if (hiddenIncrements)    ux.hincrby(sKey, "hiddenCount", hiddenIncrements);
-      if (escIncrements)       ux.hincrby(sKey, "escCount", escIncrements);
-      if (textIncrements)      ux.hincrby(sKey, "textCount", textIncrements);
       if (hasMouseMove)        ux.hset(sKey, "hadMouseMove", "true");
       if (lastHiddenTs !== null) ux.hset(sKey, "lastHiddenTs", lastHiddenTs);
       if (hiddenDurationDelta) ux.hincrby(sKey, "hiddenDuration", hiddenDurationDelta);
@@ -309,14 +319,12 @@ app.post("/track/events", async (req, res) => {
     }
 
     if (changed) {
-      const u = await redis.hmget(sKey, "hiddenCount", "escCount", "hiddenDuration", "textCount", "hadMouseMove");
+      const u = await redis.hmget(sKey, "hiddenCount", "hiddenDuration", "hadMouseMove");
       broadcastSSE("update", {
         id:             sessionId,
         hiddenCount:    u[0] || "0",
-        escCount:       u[1] || "0",
-        hiddenDuration: u[2] || "0",
-        textCount:      u[3] || "0",
-        hadMouseMove:   u[4] || "false",
+        hiddenDuration: u[1] || "0",
+        hadMouseMove:   u[2] || "false",
       });
     }
 
@@ -400,7 +408,7 @@ app.get("/admin/analytics", async (req, res) => {
     const { from, to, page = "1", pageSize = "50" } = req.query;
     const { minScore, maxScore } = getScoreRange(from, to);
     const sites  = parseSites(req.query.sites);
-    const limit  = Math.max(1, Math.min(Number(pageSize) || 50, 100));
+    const limit  = Math.max(1, Math.min(Number(pageSize) || 50, 1000));
     const pageN  = Math.max(1, Number(page) || 1);
     const offset = (pageN - 1) * limit;
 
@@ -430,12 +438,14 @@ app.get("/admin/analytics/stats", async (req, res) => {
     const uniqueIPs = new Set();
     const activeIPs = new Set();
     const gclidIPs  = new Set();
+    const fullscreenIPs = new Set();
     const now = Date.now();
     for (const s of sessions) {
       const ip = s.ip || "unknown";
       uniqueIPs.add(ip);
       if (now - Number(s.lastSeen) < ACTIVE_WINDOW_MS) activeIPs.add(ip);
       if ((s.gclid || "").trim()) { withGclid++; gclidIPs.add(ip); }
+      if (s.hadFullscreen === "true" || s.isFullscreen === "true") fullscreenIPs.add(ip);
       totalClicks += Number(s.clicks) || 0;
       const activeDur = activeDurationOf(s);
       if (activeDur > 0) { totalDuration += activeDur; durCount++; }
@@ -447,6 +457,7 @@ app.get("/admin/analytics/stats", async (req, res) => {
       active:      activeIPs.size,
       withGclid,
       gclidIPs:    gclidIPs.size,
+      fullscreenIPs: fullscreenIPs.size,
       totalClicks,
       avgDuration: durCount ? Math.round(totalDuration / durCount) : 0,
     });
@@ -455,115 +466,52 @@ app.get("/admin/analytics/stats", async (req, res) => {
   }
 });
 
+// Delete every session for the given IPs. New visits from them are still tracked.
+// Scans the session index once, however many IPs are passed.
+async function deleteIPs(ips) {
+  const wanted = new Set(ips);
+  const ids = await redis.zrevrange(KEY_ANALYTICS, 0, -1);
+
+  const pipeline = redis.pipeline();
+  for (const id of ids) pipeline.hget(keySession(id), "ip");
+  const results = await pipeline.exec();
+
+  const toDelete = ids.filter((id, i) => wanted.has(results[i][1]));
+
+  if (toDelete.length) {
+    const tx = redis.multi();
+    for (const id of toDelete) {
+      tx.del(keySession(id));
+      tx.del(keySessionEvents(id));
+      tx.zrem(KEY_ANALYTICS, id);
+      tx.setex(keyDeleted(id), ANALYTICS_SESSION_TTL, "1");
+    }
+    await tx.exec();
+  }
+
+  for (const ip of wanted) broadcastSSE("ip-deleted", { ip });
+  return toDelete.length;
+}
+
 app.delete("/admin/analytics/ip/:ip", async (req, res) => {
   try {
     const ip = req.params.ip; // Express already URL-decodes params
-    const ids = await redis.zrevrange(KEY_ANALYTICS, 0, -1);
-
-    const pipeline = redis.pipeline();
-    for (const id of ids) pipeline.hget(keySession(id), "ip");
-    const results = await pipeline.exec();
-
-    const toDelete = ids.filter((id, i) => results[i][1] === ip);
-
-    if (toDelete.length) {
-      const tx = redis.multi();
-      for (const id of toDelete) {
-        tx.del(keySession(id));
-        tx.del(keySessionEvents(id));
-        tx.zrem(KEY_ANALYTICS, id);
-      }
-      await tx.exec();
-    }
-
-    await redis.setex(`analytics:blocked:${ip}`, 48 * 3600, "1");
-    broadcastSSE("ip-deleted", { ip });
-    res.json({ deleted: toDelete.length, ip });
+    res.json({ deleted: await deleteIPs([ip]), ip });
   } catch (err) {
     console.error("[delete-ip]", err.message);
     res.status(500).json({ error: err.message });
   }
 });
 
-// ─── IP enrichment (ipapi.is) ─────────────────────────────────────
-
-app.get("/admin/ip-info/:ip", async (req, res) => {
-  const { ip } = req.params;
-  const cacheKey = `ipinfo:${ip}`;
+app.post("/admin/analytics/delete-ips", async (req, res) => {
   try {
-    const cached = await redis.get(cacheKey);
-    if (cached) return res.json(JSON.parse(cached));
-
-    const apiKey = process.env.IPAPI_IS_KEY;
-    if (!apiKey) return res.status(503).json({ error: "IPAPI_IS_KEY not set" });
-
-    const r = await fetch(`https://api.ipapi.is/?q=${encodeURIComponent(ip)}&key=${encodeURIComponent(apiKey)}`);
-    if (!r.ok) return res.status(502).json({ error: `ipapi.is returned ${r.status}` });
-    const data = await r.json();
-
-    if (data.error) return res.status(400).json({ error: data.error });
-
-    const loc     = data.location || {};
-    const asn     = data.asn      || {};
-    const company = data.company  || {};
-
-    const is_proxy      = !!data.is_proxy;
-    const is_vpn        = !!data.is_vpn;
-    const is_tor        = !!data.is_tor;
-    const is_datacenter = !!data.is_datacenter;
-    const is_mobile     = !!data.is_mobile;
-
-    let connection_type;
-    if      (is_tor)         connection_type = "Tor";
-    else if (is_vpn)         connection_type = "VPN";
-    else if (is_proxy)       connection_type = "Proxy";
-    else if (is_datacenter)  connection_type = "Datacenter";
-    else if (is_mobile)      connection_type = "Mobile";
-    else {
-      const t = (asn.type || company.type || "").toLowerCase();
-      if      (t === "isp")        connection_type = "Residential";
-      else if (t === "hosting")    connection_type = "Datacenter";
-      else if (t === "education")  connection_type = "Education";
-      else if (t === "government") connection_type = "Government";
-      else if (t === "business")   connection_type = "Business";
-      else if (t === "banking")    connection_type = "Banking";
-      else                         connection_type = "Residential";
+    const { ips } = req.body || {};
+    if (!Array.isArray(ips) || !ips.length || !ips.every((ip) => typeof ip === "string" && ip)) {
+      return res.status(400).json({ error: "ips[] required" });
     }
-
-    // ipapi.is returns location.country as a full name and location.country_code as ISO-2
-    const result = {
-      ip,
-      country:         loc.country || "",
-      country_code:    loc.country_code || asn.country || "",
-      city:            loc.city    || "",
-      region:          loc.state   || loc.region || "",
-      isp:             asn.org     || company.name || "",
-      org:             company.name || asn.org || "",
-      asn:             asn.asn     ? String(asn.asn) : "",
-      connection_type,
-      is_proxy,
-      is_vpn,
-      is_tor,
-      is_datacenter,
-    };
-
-    await redis.setex(cacheKey, 24 * 3600, JSON.stringify(result));
-    res.json(result);
+    res.json({ deleted: await deleteIPs(ips), ips: ips.length });
   } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.delete("/admin/ip-info-cache", async (req, res) => {
-  try {
-    // SCAN instead of KEYS so a big keyspace doesn't block Redis
-    let deleted = 0;
-    const stream = redis.scanStream({ match: "ipinfo:*", count: 200 });
-    for await (const keys of stream) {
-      if (keys.length) { deleted += keys.length; await redis.del(...keys); }
-    }
-    res.json({ deleted });
-  } catch (err) {
+    console.error("[delete-ips]", err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -599,5 +547,5 @@ app.listen(PORT, () => {
   console.log(`Analytics standalone running on port ${PORT}`);
   console.log(`  Admin UI:  http://localhost:${PORT}/`);
   console.log(`  Tracker:   http://localhost:${PORT}/tracker.js`);
-  if (!ADMIN_PASSWORD) console.warn("  ⚠ ADMIN_PASSWORD not set — the dashboard and /admin API are public");
+  if (!ADMIN_PASSWORD) console.warn("  ⚠ ADMIN_PASSWORD not set — the dashboard is locked until you set it (tracking still works)");
 });
